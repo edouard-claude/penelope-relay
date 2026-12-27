@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod hub;
 mod media;
 use axum::{
     Router,
@@ -10,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use hub::{Connection, Hub, Role};
 use std::{
     env,
     sync::{Arc, Mutex},
@@ -18,20 +20,10 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
-struct Hub {
+struct Relay {
     admin: String,
     secret: String,
-    slots: Mutex<Slots>,
-}
-struct Peer {
-    id: u64,
-    send: mpsc::Sender<Message>,
-}
-#[derive(Default)]
-struct Slots {
-    token: String,
-    mac: Option<Peer>,
-    phone: Option<Peer>,
+    slots: Mutex<Hub<mpsc::Sender<Message>>>,
 }
 
 fn equal(a: &str, b: &str) -> bool {
@@ -41,7 +33,7 @@ fn header<'a>(h: &'a HeaderMap, k: &str) -> &'a str {
     h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default()
 }
 async fn upgrade(
-    State(hub): State<Arc<Hub>>,
+    State(hub): State<Arc<Relay>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -57,7 +49,7 @@ async fn upgrade(
     if headers.contains_key("origin")
         || token.len() != 64
         || !token.bytes().all(|c| c.is_ascii_hexdigit())
-        || (!mac && !equal(token, &hub.slots.lock().unwrap().token))
+        || (!mac && !hub.slots.lock().unwrap().accepts(token))
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -66,62 +58,67 @@ async fn upgrade(
         .max_frame_size(65536)
         .on_upgrade(move |socket| serve(hub, socket, mac, token))
 }
-async fn serve(hub: Arc<Hub>, mut socket: WebSocket, mac: bool, token: String) {
-    let id = rand::random();
+async fn serve(hub: Arc<Relay>, mut socket: WebSocket, mac: bool, token: String) {
+    let who = Connection {
+        role: if mac { Role::Mac } else { Role::Phone },
+        id: rand::random(),
+    };
     let (send, mut rx) = mpsc::channel(16);
-    let peer = Peer { id, send };
     let Ok((user, password)) =
         turn::auth::generate_long_term_credentials(&hub.secret, Duration::from_secs(3600))
     else {
         return;
     };
-    let config = serde_json::json!({"user":user,"password":password});
-    if socket
-        .send(Message::Text(config.to_string().into()))
-        .await
-        .is_err()
-    {
-        return;
-    }
+    let config = Message::Text(
+        serde_json::json!({"user":user,"password":password})
+            .to_string()
+            .into(),
+    );
     {
         let mut s = hub.slots.lock().unwrap();
-        if mac {
-            s.phone = None;
-            s.token = token;
-            s.mac = Some(peer);
+        // Réserver les deux messages avant de remplacer le téléphone.
+        let host = s.host().cloned();
+        let mut notices = if !mac {
+            let Some(host) = &host else { return };
+            let Ok(slots) = host.try_reserve_many(2) else {
+                return;
+            };
+            Some(slots)
         } else {
-            if !equal(&s.token, &token) {
-                return;
+            None
+        };
+        if !s.connect(who, &token, send) {
+            return;
+        }
+        if let Some(slots) = &mut notices {
+            for (slot, msg) in slots.zip([config.clone(), Message::Text("join".into())]) {
+                slot.send(msg);
             }
-            let Some(host) = s.mac.as_ref() else { return };
-            if host
-                .send
-                .try_send(Message::Text(config.to_string().into()))
-                .is_err()
-                || host.send.try_send(Message::Text("join".into())).is_err()
-            {
-                return;
-            }
-            s.phone = Some(peer);
         }
     }
+    // Premier envoi avant toute trame de signalisation. Même nettoyage en
+    // cas d'échec d'écriture que pour une déconnexion ordinaire.
+    let mut initial = Some(config);
     let mut tick = tokio::time::interval(Duration::from_secs(20));
     let mut alive = true;
     loop {
-        let out = tokio::select! {
-            _=tick.tick()=>{if !alive {break} alive=false;Message::Ping(vec![].into())},
-            item=rx.recv()=>match item {Some(m)=>m,None=>break},
-            item=socket.recv()=>match item {
-                Some(Ok(Message::Pong(_)))=>{alive=true;continue},
-                Some(Ok(Message::Ping(b)))=>Message::Pong(b),
-                Some(Ok(Message::Text(t))) if t.starts_with("v1.")=>{
-                    let s=hub.slots.lock().unwrap();
-                    let (me,other)=if mac {(&s.mac,&s.phone)}else{(&s.phone,&s.mac)};
-                    if me.as_ref().map(|p|p.id)!=Some(id){break}
-                    if let Some(p)=other && p.send.try_send(Message::Text(t)).is_err(){break}
-                    continue
-                },
-                _=>break
+        let out = if let Some(config) = initial.take() {
+            config
+        } else {
+            tokio::select! {
+                _=tick.tick()=>{if !alive {break} alive=false;Message::Ping(vec![].into())},
+                item=rx.recv()=>match item {Some(m)=>m,None=>break},
+                item=socket.recv()=>match item {
+                    Some(Ok(Message::Pong(_)))=>{alive=true;continue},
+                    Some(Ok(Message::Ping(b)))=>Message::Pong(b),
+                    Some(Ok(Message::Text(t))) if t.starts_with("v1.")=>{
+                        let s=hub.slots.lock().unwrap();
+                        let Ok(other)=s.route(who) else {break};
+                        if let Some(send)=other && send.try_send(Message::Text(t)).is_err(){break}
+                        continue
+                    },
+                    _=>break
+                }
             }
         };
         if !matches!(
@@ -131,15 +128,8 @@ async fn serve(hub: Arc<Hub>, mut socket: WebSocket, mac: bool, token: String) {
             break;
         }
     }
-    let mut s = hub.slots.lock().unwrap();
-    if mac && s.mac.as_ref().map(|p| p.id) == Some(id) {
-        *s = Slots::default()
-    }
-    if !mac && s.phone.as_ref().map(|p| p.id) == Some(id) {
-        s.phone = None;
-        if let Some(p) = &s.mac {
-            let _ = p.send.try_send(Message::Text("left".into()));
-        }
+    if let Some(host) = hub.slots.lock().unwrap().disconnect(who) {
+        let _ = host.try_send(Message::Text("left".into()));
     }
 }
 
@@ -157,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
         rand::random::<u128>()
     );
     let _turn = media::start(env::var("PUBLIC_IPV4")?.parse()?, secret.clone()).await?;
-    let hub = Arc::new(Hub {
+    let hub = Arc::new(Relay {
         admin,
         secret,
         slots: Mutex::default(),
@@ -165,7 +155,10 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/v1/signal", get(upgrade))
         .route("/health", get(|| async { "ok" }))
+        .layer(axum::middleware::from_fn(penelope_relay::count_failures))
         .with_state(hub);
-    axum::serve(tokio::net::TcpListener::bind("127.0.0.1:8787").await?, app).await?;
+    axum::serve(tokio::net::TcpListener::bind("127.0.0.1:8787").await?, app)
+        .with_graceful_shutdown(penelope_relay::shutdown())
+        .await?;
     Ok(())
 }

@@ -1,5 +1,9 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '18 4 * * 1'
 permissions:
   contents: read
 jobs:
@@ -20,3 +24,14 @@ jobs:
           ./deploy/configure.sh voix.example.org 203.0.113.10
           docker compose --profile tls config --quiet
           docker compose --env-file .env -f deploy/live.yaml config --quiet
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Installer Cargo Audit avec ses dépendances verrouillées
+        run: cargo install --locked --version 0.23.0 cargo-audit
+      - name: Vérifier les avis RustSec
+        run: cargo audit

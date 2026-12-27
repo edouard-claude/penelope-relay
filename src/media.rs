@@ -91,7 +91,12 @@ impl Conn for PublicOnly {
     }
 }
 pub async fn start(ip: Ipv4Addr, secret: String) -> anyhow::Result<Server> {
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:3478").await?;
+    let bind = if ip.is_loopback() {
+        ip
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    let socket = tokio::net::UdpSocket::bind((bind, 3478)).await?;
     Ok(Server::new(ServerConfig {
         conn_configs: vec![ConnConfig {
             conn: Arc::new(socket),
@@ -100,7 +105,7 @@ pub async fn start(ip: Ipv4Addr, secret: String) -> anyhow::Result<Server> {
                 min_port: 49160,
                 max_port: 49223,
                 max_retries: 12,
-                address: "0.0.0.0".into(),
+                address: bind.to_string(),
                 net: Arc::new(Net::new(None)),
             })),
         }],

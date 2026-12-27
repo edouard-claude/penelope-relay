@@ -2,6 +2,7 @@ name: penelope-relay
 x-base: &base
   network_mode: host
   restart: unless-stopped
+  stop_grace_period: 25s
   read_only: true
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
@@ -25,17 +26,17 @@ services:
     entrypoint: ["/bin/sh","-ec","umask 077; set -a; . /run/env; exec /app/companion"]
     environment:
       PENELOPE_NATS_URL: tls://127.0.0.1:4222
-      PENELOPE_NATS_DEVICE: vps
+      PENELOPE_NATS_DEVICE: gateway
       PENELOPE_NATS_CA: /run/client/ca.crt
-      PENELOPE_NATS_KEY: /run/client/vps.key
-      PENELOPE_NATS_CERT: /run/client/vps.crt
+      PENELOPE_NATS_KEY: /run/client/gateway.key
+      PENELOPE_NATS_CERT: /run/client/gateway.crt
       PENELOPE_SYNC_DB: /data/ui.sqlite
     volumes:
       - ./companion:/app/companion:ro
       - ./penelope-sync:/app/penelope-sync:ro
       - ./mobile:/run/mobile:ro
       - ./sync.env:/run/env:ro
-      - /opt/penelope-sync/secrets/vps:/run/client:ro
+      - /opt/penelope-sync/secrets/gateway:/run/client:ro
       - data:/data
   edge:
     user: "101:101"
