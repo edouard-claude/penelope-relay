@@ -1,0 +1,29 @@
+[package]
+name = "penelope-relay"
+default-run = "penelope-relay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Signalisation WebRTC, STUN et TURN pour Pénélope"
+license = "MIT"
+repository = "https://github.com/edouard-claude/penelope-relay"
+readme = "README.md"
+
+[dependencies]
+# Serveur HTTP local et WebSocket derrière le terminateur TLS.
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+# Serveur STUN et TURN UDP, plage d'allocation bornée.
+turn = "=0.17.4"
+async-trait = "0.1"
+webrtc-util = { version = "=0.17.4", features=["conn","vnet"], default-features=false }
+# Identifiants TURN éphémères, comparaison à temps constant et messages de contrôle.
+rand = "0.9"
+subtle = "2"
+serde_json = "1"
+anyhow = "1"
+# Diagnostic TURN optionnel, sans journalisation par défaut.
+env_logger = {version="0.11",default-features=false}
+
+[profile.dev]
+debug = 0

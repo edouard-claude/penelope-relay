@@ -1,0 +1,24 @@
+# Passerelle mobile et proxy existant
+
+Le fichier [live.yaml](../deploy/live.yaml) réunit trois services sous Linux. Le relais écoute sur la boucle locale au port 8787 pour la signalisation, la passerelle au port 8790 pour les conversations. Nginx termine TLS sur le port 8443. Les ports UDP restent les mêmes que pour [l’installation simple](exploitation.md). Ne lance pas Caddy en parallèle.
+
+## Préparer le serveur
+
+Dans `/opt/penelope-relay`, place les fichiers `live.yaml`, `nginx.conf`, `edge-cert.sh` et les binaires Linux `penelope-relay`, `companion` et `penelope-sync`. Les deux premiers proviennent de `cargo build --release --locked --bins` dans ce dépôt. Le troisième vient du [moteur](https://github.com/edouard-claude/penelope). Choisis des binaires adaptés à l’architecture du VPS.
+
+- Renseigne `PUBLIC_IPV4` dans un fichier privé `.env` du répertoire de déploiement.
+- Crée deux secrets indépendants dans `admin` et `mobile`, chacun avec 32 octets aléatoires encodés en hexadécimal et un mode 600. Le Mac les utilise pour la signalisation et l’enregistrement de l’appareil.
+- Prépare le [journal NATS](https://github.com/edouard-claude/penelope/blob/main/docs/sync.md) et ses certificats. Vérifie le montage de `/opt/penelope-sync/secrets/vps`. Le fichier privé `sync.env` contient la clé du journal. La passerelle ne requiert aucune clé OpenRouter.
+- Crée le répertoire `tls`. Définis `RELAY_CERT_DIR` avec le chemin absolu du répertoire contenant `fullchain.pem` et `privkey.pem` pour ton domaine. Exécute `./edge-cert.sh` avant le premier démarrage et après chaque renouvellement, avec la même variable.
+
+```sh
+cd /opt/penelope-relay
+docker compose -f live.yaml config --quiet
+docker compose -f live.yaml up -d
+```
+
+## Séparation des accès
+
+`/v1/device` enregistre une seule identité de téléphone. Un corps vide avec le jeton d’administration de la passerelle révoque cette identité. `/v1/sync` refuse les autres identités. Le service TURN ne monte ni la clé du journal ni le fichier d’enregistrement du téléphone.
+
+Garde les clés, le volume de données et les certificats hors du dépôt. Pour contrôler la configuration, utilise `config --quiet` afin de ne pas afficher les valeurs développées.

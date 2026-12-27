@@ -1,0 +1,9 @@
+{$RELAY_DOMAIN} {
+  @signal path /v1/signal /health
+  handle @signal {
+    reverse_proxy 127.0.0.1:8787
+  }
+  handle {
+    respond 404
+  }
+}

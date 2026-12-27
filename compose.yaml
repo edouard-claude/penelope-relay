@@ -1,0 +1,31 @@
+services:
+  relay:
+    build: .
+    network_mode: host
+    environment:
+      PUBLIC_IPV4: ${PUBLIC_IPV4:?renseigner PUBLIC_IPV4}
+      PENELOPE_ADMIN: ${PENELOPE_ADMIN:?renseigner PENELOPE_ADMIN}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 96
+    logging:
+      options:
+        max-size: 5m
+        max-file: "2"
+  caddy:
+    profiles: [tls]
+    image: caddy:2-alpine
+    network_mode: host
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - settings:/config
+    restart: unless-stopped
+volumes:
+  certificates:
+  settings:

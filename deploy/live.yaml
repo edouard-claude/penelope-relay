@@ -1,0 +1,50 @@
+name: penelope-relay
+x-base: &base
+  network_mode: host
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 96
+  mem_limit: 192m
+  logging:
+    options: {max-size: "4m", max-file: "2"}
+services:
+  relay:
+    <<: *base
+    image: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+    entrypoint: ["/bin/sh","-ec",'export PENELOPE_ADMIN=$$(cat /run/admin); exec /app/relay']
+    environment:
+      PUBLIC_IPV4: ${PUBLIC_IPV4:?renseigner PUBLIC_IPV4}
+    volumes:
+      - ./penelope-relay:/app/relay:ro
+      - ./admin:/run/admin:ro
+  companion:
+    <<: *base
+    image: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+    entrypoint: ["/bin/sh","-ec","umask 077; set -a; . /run/env; exec /app/companion"]
+    environment:
+      PENELOPE_NATS_URL: tls://127.0.0.1:4222
+      PENELOPE_NATS_DEVICE: vps
+      PENELOPE_NATS_CA: /run/client/ca.crt
+      PENELOPE_NATS_KEY: /run/client/vps.key
+      PENELOPE_NATS_CERT: /run/client/vps.crt
+      PENELOPE_SYNC_DB: /data/ui.sqlite
+    volumes:
+      - ./companion:/app/companion:ro
+      - ./penelope-sync:/app/penelope-sync:ro
+      - ./mobile:/run/mobile:ro
+      - ./sync.env:/run/env:ro
+      - /opt/penelope-sync/secrets/vps:/run/client:ro
+      - data:/data
+  edge:
+    user: "101:101"
+    <<: *base
+    image: nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
+    entrypoint: ["nginx","-g","daemon off;"]
+    tmpfs: [/tmp]
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./tls:/tls:ro
+volumes:
+  data:
