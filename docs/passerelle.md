@@ -43,3 +43,13 @@ Le jeton `admin` commande la signalisation et `mobile` l’inscription du télé
 ## Surveillance
 
 Les processus Rust comptent les réponses 401, 409, 429 et 503. Ils écrivent un cumul par code aux puissances de deux puis tous les 1 024 refus. Les compteurs repartent à zéro après redémarrage. Nginx journalise les refus 429 de son propre limiteur. Ces événements ne contiennent ni jeton, ni corps de requête, ni adresse IP. Le délai d’arrêt de 25 secondes laisse terminer les requêtes en cours, bornées à 14 secondes pour le sous-processus de synchronisation.
+
+## Opération non confirmée
+
+Un 503 ne confirme ni inscription ni révocation. Le Mac garde la même demande et
+réessaie jusqu’au 204, ou demande une révocation explicite avec un corps vide.
+Après écriture de l’intention, la passerelle suspend les synchronisations et
+refuse toute inscription incompatible. Au redémarrage, la présence de
+`device.pending` maintient la suspension, même si `device` contient encore
+l’ancienne identité. Seule la confirmation durable lève cette suspension.
+Ne jamais restaurer manuellement l’ancienne clé.
