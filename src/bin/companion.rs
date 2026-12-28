@@ -26,9 +26,14 @@ const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 struct Access {
     registrar: String,
-    key: RwLock<String>,
+    identity: RwLock<Identity>,
     data: PathBuf,
     slots: Semaphore,
+}
+
+struct Identity {
+    key: String,
+    pending: Option<String>,
 }
 
 fn valid(key: &str) -> bool {
@@ -38,15 +43,20 @@ fn valid(key: &str) -> bool {
 impl Access {
     fn load(data: PathBuf, registrar: String) -> anyhow::Result<Self> {
         anyhow::ensure!(valid(&registrar), "jeton d'administration invalide");
-        let key = match fs::read_to_string(data.join("device")) {
-            Ok(key) => key,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error.into()),
+        let read = |name: &str| -> anyhow::Result<Option<String>> {
+            match fs::read_to_string(data.join(name)) {
+                Ok(key) if key.is_empty() || valid(&key) => Ok(Some(key)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                _ => anyhow::bail!("état d'association invalide"),
+            }
         };
-        anyhow::ensure!(key.is_empty() || valid(&key), "état d'association invalide");
+        let key = read("device")?.unwrap_or_default();
+        let pending = read("device.pending")?;
+        // Une intention persistée interdit de réactiver la clé précédente au redémarrage.
+        sync_dir(&data).map_err(|_| anyhow::anyhow!("état d'association non confirmé"))?;
         Ok(Self {
             registrar,
-            key: RwLock::new(key),
+            identity: RwLock::new(Identity { key, pending }),
             data,
             slots: Semaphore::new(3),
         })
@@ -54,7 +64,7 @@ impl Access {
 
     /// Le volume appartient à une seule instance. Création exclusive, droits
     /// privés et renommage atomique sur le même système de fichiers.
-    fn persist(&self, body: &str) -> io::Result<()> {
+    fn persist(&self, name: &str, body: &str) -> io::Result<()> {
         let staging = self
             .data
             .join(format!(".device-{:032x}", rand::random::<u128>()));
@@ -69,12 +79,16 @@ impl Access {
         let result = file
             .write_all(body.as_bytes())
             .and_then(|_| file.sync_all())
-            .and_then(|_| fs::rename(&staging, self.data.join("device")));
+            .and_then(|_| fs::rename(&staging, self.data.join(name)));
         if result.is_err() {
             let _ = fs::remove_file(staging);
         }
         result
     }
+}
+
+fn sync_dir(data: &std::path::Path) -> io::Result<()> {
+    fs::File::open(data)?.sync_all()
 }
 
 fn bearer(headers: &HeaderMap) -> &str {
@@ -99,24 +113,43 @@ async fn register(
     if !body.is_empty() && !valid(&body) {
         return StatusCode::BAD_REQUEST;
     }
-    // Sérialise l'enregistrement et la révocation avec les requêtes admises.
-    let mut current = access.key.write().await;
-    if !bool::from(current.as_bytes().ct_eq(body.as_bytes())) {
-        if !current.is_empty() && !body.is_empty() {
-            return StatusCode::CONFLICT;
-        }
-        if access.persist(&body).is_err() {
+    change(&access, body, sync_dir).await
+}
+
+async fn change(
+    access: &Access,
+    body: String,
+    confirm: impl FnOnce(&std::path::Path) -> io::Result<()>,
+) -> StatusCode {
+    let mut current = access.identity.write().await;
+    if let Some(wanted) = &current.pending {
+        if !body.is_empty() && !bool::from(wanted.as_bytes().ct_eq(body.as_bytes())) {
             return UNAVAILABLE;
         }
-        *current = body;
+    } else {
+        if bool::from(current.key.as_bytes().ct_eq(body.as_bytes())) {
+            return StatusCode::NO_CONTENT;
+        }
+        if !current.key.is_empty() && !body.is_empty() {
+            return StatusCode::CONFLICT;
+        }
     }
-    #[cfg(unix)]
-    if fs::File::open(&access.data)
-        .and_then(|dir| dir.sync_all())
-        .is_err()
+    // Synchroniser l'intention AVANT le renommage de device. Une panne peut
+    // laisser l'ancienne entrée sur disque, jamais la rendre utilisable.
+    if access.persist("device.pending", &body).is_err() {
+        return UNAVAILABLE;
+    }
+    current.pending = Some(body.clone());
+    if sync_dir(&access.data).is_err()
+        || access.persist("device", &body).is_err()
+        || confirm(&access.data).is_err()
+        || fs::remove_file(access.data.join("device.pending")).is_err()
+        || sync_dir(&access.data).is_err()
     {
         return UNAVAILABLE;
     }
+    current.key = body;
+    current.pending = None;
     StatusCode::NO_CONTENT
 }
 async fn handle(
@@ -125,8 +158,11 @@ async fn handle(
     body: String,
 ) -> Result<String, StatusCode> {
     let token = bearer(&headers);
-    let current = access.key.read().await;
-    if token.len() != 64 || !bool::from(token.as_bytes().ct_eq(current.as_bytes())) {
+    let current = access.identity.read().await;
+    if current.pending.is_some() {
+        return Err(UNAVAILABLE);
+    }
+    if token.len() != 64 || !bool::from(token.as_bytes().ct_eq(current.key.as_bytes())) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let _permit = access
@@ -223,7 +259,7 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(set(&access, "invalide").await, StatusCode::BAD_REQUEST);
-        assert_eq!(*dir.load().key.read().await, first);
+        assert_eq!(dir.load().identity.read().await.key, first);
         assert_eq!(set(&access, "").await, StatusCode::NO_CONTENT);
         assert_eq!(set(&access, "").await, StatusCode::NO_CONTENT);
         assert_eq!(
@@ -231,7 +267,7 @@ mod tests {
             Err(StatusCode::UNAUTHORIZED)
         );
         assert_eq!(set(&access, &other).await, StatusCode::NO_CONTENT);
-        assert_eq!(*dir.load().key.read().await, other);
+        assert_eq!(dir.load().identity.read().await.key, other);
     }
     #[tokio::test]
     async fn concurrent_registration_has_one_winner() {
@@ -239,7 +275,7 @@ mod tests {
         let access = dir.load();
         let first = "b".repeat(64);
         let second = "c".repeat(64);
-        let guard = access.key.write().await;
+        let guard = access.identity.write().await;
         let a = tokio::spawn(register(
             State(access.clone()),
             auth(&access.registrar),
@@ -258,7 +294,7 @@ mod tests {
             (StatusCode::CONFLICT, StatusCode::NO_CONTENT) => second,
             _ => panic!("une seule inscription doit être acceptée"),
         };
-        assert_eq!(*dir.load().key.read().await, winner);
+        assert_eq!(dir.load().identity.read().await.key, winner);
         let _all = access.slots.acquire_many(3).await.unwrap();
         assert_eq!(
             handle(State(access.clone()), auth(&winner), String::new()).await,
@@ -272,10 +308,41 @@ mod tests {
         let file = dir.0.join("device");
         fs::create_dir(&file).unwrap();
         assert_eq!(set(&access, &"b".repeat(64)).await, UNAVAILABLE);
-        assert!(access.key.read().await.is_empty());
+        assert!(access.identity.read().await.key.is_empty());
         assert!(Access::load(dir.0.clone(), access.registrar.clone()).is_err());
         fs::remove_dir(&file).unwrap();
         fs::write(file, "invalid").unwrap();
         assert!(Access::load(dir.0.clone(), access.registrar.clone()).is_err());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_changes_suspend_sync_across_restarts() {
+        let dir = Fixture::new();
+        let access = dir.load();
+        let first = "b".repeat(64);
+        let other = "c".repeat(64);
+        let fail = |_: &std::path::Path| Err(io::Error::other("panne"));
+        assert_eq!(change(&access, first.clone(), fail).await, UNAVAILABLE);
+        assert_eq!(
+            handle(State(access.clone()), auth(&first), String::new()).await,
+            Err(UNAVAILABLE)
+        );
+        assert_eq!(set(&access, &other).await, UNAVAILABLE);
+        let access = dir.load();
+        assert_eq!(set(&access, &other).await, UNAVAILABLE);
+        assert_eq!(set(&access, &first).await, StatusCode::NO_CONTENT);
+        assert_eq!(change(&access, String::new(), fail).await, UNAVAILABLE);
+        // Le renommage de device est perdu, l'intention durable subsiste.
+        fs::write(dir.0.join("device"), &first).unwrap();
+        let access = dir.load();
+        assert_eq!(
+            handle(State(access.clone()), auth(&first), String::new()).await,
+            Err(UNAVAILABLE)
+        );
+        assert_eq!(set(&access, &first).await, UNAVAILABLE);
+        assert_eq!(set(&access, "").await, StatusCode::NO_CONTENT);
+        assert!(dir.load().identity.read().await.key.is_empty());
+        assert_eq!(change(&access, other, fail).await, UNAVAILABLE);
+        assert_eq!(set(&access, "").await, StatusCode::NO_CONTENT);
     }
 }
