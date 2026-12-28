@@ -18,7 +18,7 @@ turn = "=0.17.4"
 async-trait = "0.1"
 webrtc-util = { version = "=0.17.4", features=["conn","vnet"], default-features=false }
 # Identifiants TURN éphémères, comparaison à temps constant et messages de contrôle.
-rand = "0.9"
+rand = "0.10"
 subtle = "2"
 serde_json = "1"
 anyhow = "1"
