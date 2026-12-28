@@ -10,7 +10,18 @@
 
 Le Mac et l’iPhone se retrouvent grâce à un petit serveur Rust que tu héberges sur ton VPS. Ils essaient de communiquer directement. Si le réseau bloque ce trajet, TURN relaie les paquets WebRTC. Le Mac n’a besoin d’aucun port entrant ouvert sur Internet.
 
-[Installer](#installation) · [Exploitation](docs/exploitation.md) · [Synchronisation](docs/passerelle.md) · [Moteur](https://github.com/edouard-claude/penelope) · [Apps Mac et iOS](https://github.com/edouard-claude/penelope-ui)
+[Installer](#installation) · [Exploitation](docs/exploitation.md) · [Passerelle mobile](docs/passerelle.md) · [Sync](https://github.com/edouard-claude/penelope/blob/main/docs/sync.md) · [Moteur](https://github.com/edouard-claude/penelope) · [Apps Mac et iOS](https://github.com/edouard-claude/penelope-ui)
+
+## Quel service héberger sur le VPS ?
+
+Ce dépôt fournit deux binaires. Tu peux installer le relais seul pour la voix, puis ajouter la passerelle pour le chat partagé.
+
+| Service | Rôle |
+| --- | --- |
+| [`penelope-relay`](docs/exploitation.md) | Met en relation les [apps Mac et iPhone](https://github.com/edouard-claude/penelope-ui) par signalisation WebRTC et STUN. TURN relaie les paquets si nécessaire. |
+| [`companion`](docs/passerelle.md) | Expose la passerelle HTTPS du journal à l’iPhone. Elle utilise [`penelope-sync`](https://github.com/edouard-claude/penelope/tree/main/crates/penelope-sync), fourni par le [dépôt du moteur](https://github.com/edouard-claude/penelope). |
+
+Pour le chat, [installe également NATS JetStream et les workers Sync](https://github.com/edouard-claude/penelope/blob/main/docs/sync.md#installation-du-vps). Le Mac répond en priorité. Le worker du VPS peut prendre le relais via OpenRouter pendant son absence. Le Mac relit les échanges à son retour.
 
 ## Du QR code au premier appel
 
